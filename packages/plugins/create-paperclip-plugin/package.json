@@ -1,0 +1,41 @@
+{
+  "name": "@paperclipai/create-paperclip-plugin",
+  "version": "0.1.0",
+  "license": "MIT",
+  "homepage": "https://github.com/sllying/B-Project#readme",
+  "bugs": {
+    "url": "https://github.com/sllying/B-Project/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sllying/B-Project",
+    "directory": "packages/plugins/create-paperclip-plugin"
+  },
+  "type": "module",
+  "bin": {
+    "create-paperclip-plugin": "./dist/bin.js"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf dist",
+    "test": "pnpm -w exec vitest run --root packages/plugins/create-paperclip-plugin --config vitest.config.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@paperclipai/plugin-sdk": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "private": true
+}

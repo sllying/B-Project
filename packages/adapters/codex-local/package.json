@@ -1,0 +1,45 @@
+{
+  "name": "@paperclipai/adapter-codex-local",
+  "version": "0.3.1",
+  "license": "MIT",
+  "homepage": "https://github.com/sllying/B-Project#readme",
+  "bugs": {
+    "url": "https://github.com/sllying/B-Project/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sllying/B-Project",
+    "directory": "packages/adapters/codex-local"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./server": "./src/server/index.ts",
+    "./ui": "./src/ui/index.ts",
+    "./cli": "./src/cli/index.ts"
+  },
+  "files": [
+    "dist",
+    "skills"
+  ],
+  "scripts": {
+    "build": "tsc && cp src/server/codex-auth-merge-decision.cjs src/server/codex-auth-merge-extract.sh dist/server/",
+    "clean": "rm -rf dist",
+    "typecheck": "tsc --noEmit",
+    "probe:quota": "pnpm exec tsx src/cli/quota-probe.ts --json"
+  },
+  "dependencies": {
+    "@agentclientprotocol/codex-acp": "^1.6.2",
+    "@paperclipai/adapter-utils": "workspace:*",
+    "@paperclipai/shared": "workspace:*",
+    "picocolors": "^1.1.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "private": true
+}

@@ -1,0 +1,42 @@
+{
+  "name": "@paperclipai/adapter-cursor-cloud",
+  "version": "0.3.1",
+  "license": "MIT",
+  "homepage": "https://github.com/sllying/B-Project#readme",
+  "bugs": {
+    "url": "https://github.com/sllying/B-Project/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sllying/B-Project",
+    "directory": "packages/adapters/cursor-cloud"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./server": "./src/server/index.ts",
+    "./ui": "./src/ui/index.ts",
+    "./cli": "./src/cli/index.ts"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf dist",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@cursor/sdk": "^1.0.28",
+    "@paperclipai/adapter-utils": "workspace:*",
+    "picocolors": "^1.1.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "private": true
+}

@@ -1,0 +1,15 @@
+/bin/
+/obj/
+/.vs/
+*.user
+*.suo
+*.exe
+*.dll
+*.pdb
+*.obj
+*.res
+*.pfx
+*.p12
+*.key
+*.csv
+*.log

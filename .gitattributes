@@ -1,0 +1,7 @@
+patches/*.patch whitespace=-space-before-tab
+*.sh text eol=lf
+deploy/ops/bproject text eol=lf
+deploy/ops/*.py text eol=lf
+deploy/ops/*.sql text eol=lf
+deploy/compose.yaml text eol=lf
+Dockerfile text eol=lf

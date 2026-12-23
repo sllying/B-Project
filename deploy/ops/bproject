@@ -1,0 +1,780 @@
+#!/usr/bin/env bash
+# Run with bash on the target host. Never trace secrets or inherit a remote context.
+set +x
+set -euo pipefail
+umask 077
+unset DOCKER_CONTEXT COMPOSE_PROFILES COMPOSE_ENV_FILES COMPOSE_REMOVE_ORPHANS
+export DOCKER_HOST=unix:///var/run/docker.sock COMPOSE_DISABLE_ENV_FILE=1
+root=/opt/b-project
+private=$root/private
+die() { echo "$*" >&2; exit 1; }
+cd -P -- "$(dirname -- "$0")/.."
+[[ $EUID == 0 && $PWD =~ ^/opt/b-project/releases/[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] ||
+  die 'Run as root in /opt/b-project/releases/<id>'
+[[ $(stat -c %u:%a "$root") == 0:700 ]] || die 'Expected root-owned, mode 0700 project directory'
+exec 9>"$root/operation.lock"
+flock -n 9 || die 'Another project operation is active'
+export BPROJECT_RELEASE=${PWD##*/}
+
+compose=(docker compose --env-file /dev/null -p b-project -f "$PWD/compose.yaml")
+project_compose() { "${compose[@]}" "$@"; }
+offline_container() {
+  docker run --rm --pull never --network none --read-only --cpus 0.5 "$@"
+}
+offline_run() {
+  offline_container --memory 128m --memory-swap 160m "$@"
+}
+require_idle() {
+  # Include created and stopping one-offs, even after an interrupted CLI.
+  local jobs attempt
+  for attempt in 1 2 3 4; do
+    jobs=$(docker ps -a --filter label=com.docker.compose.project=b-project \
+      --format '{{.Label "com.docker.compose.oneoff"}} {{.Label "bproject.operation"}}') ||
+      die 'Cannot confirm one-off state'
+    if [[ ${jobs,,} != *true* && $jobs != *account-* && $jobs != *migration* &&
+          $jobs != *entitlements* && $jobs != *continuity* ]]; then return 0; fi
+    if (( attempt < 4 )); then sleep 1; fi  # Allow --rm to finish removing the container.
+  done
+  die 'Unfinished project one-off. Verify it has exited before retrying.'
+}
+require_stopped() {
+  local running occupied
+  require_idle
+  running=$(docker ps -q --filter label=com.docker.compose.project=b-project \
+    --filter label=com.docker.compose.service=app)
+  occupied=$(ss -H -ltn 'sport = :17127')
+  [[ -z $running$occupied ]] || die 'Application or port still active'
+}
+db_exec() { project_compose exec -T --user postgres db "$@"; }
+project_psql() {
+  db_exec psql -X -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -v SHOW_CONTEXT=never -d bproject "$@"
+}
+verify_catalog() {
+  # The real app login repeats the 0523 through 0529 catalog checks on restart.
+  local script scripts=(ops/verify.sql ops/industry.sql ops/execution.sql ops/channels.sql ops/devices.sql
+                       ops/assistant-handoffs.sql ops/knowledge.sql ops/continuity.sql)
+  for script in "${scripts[@]}"; do [[ -s $script ]] || return 1; done
+  cat "${scripts[@]}" | project_psql
+}
+verify_permissions() {
+  # Aggregate reconciliation is only for the existing private PG peer.
+  verify_catalog && [[ -s ops/accounting.sql ]] && project_psql <ops/accounting.sql &&
+    verify_handoff_receipts && verify_knowledge_receipts &&
+    [[ -s ops/continuity-history.sql ]] && project_psql <ops/continuity-history.sql
+}
+verify_handoff_receipts() {
+  # One snapshot, including earlier steps of a withdrawn handoff. Only a
+  # withdrawal may come from a different session, generation or owner.
+  [[ $(project_psql -c "BEGIN READ ONLY;
+    SET LOCAL statement_timeout = '45s';
+    SET LOCAL lock_timeout = '5s';
+    SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AND NOT EXISTS (
+      SELECT FROM assistant_handoffs.handoffs h
+      CROSS JOIN LATERAL generate_series(1, h.version) step(v)
+      FULL JOIN assistant_handoffs.receipts r
+        ON r.company_id = h.company_id AND r.target_id = h.id AND r.version = step.v
+      WHERE h.id IS NULL OR r.id IS NULL OR r.action IS DISTINCT FROM CASE
+        WHEN step.v = h.version AND h.status = 'revoked' THEN 'revoke'
+        WHEN step.v = 1 THEN 'issue' WHEN step.v = 2 THEN 'import'
+        WHEN step.v = 3 AND h.status = 'rejected' THEN 'reject' WHEN step.v = 3 THEN 'confirm' END
+      OR (r.action <> 'revoke' AND (r.actor_user_id,r.session_id,r.membership_generation)
+        IS DISTINCT FROM (h.user_id,h.session_id,h.membership_generation))
+    ); ROLLBACK;") == t ]] || die 'Assistant handoff receipts incomplete or unverifiable'
+}
+verify_knowledge_receipts() {
+  # Compare every transition with its original actor and generation. A later
+  # revocation must not invalidate an earlier check at its recorded clocks.
+  [[ $(project_psql -c "BEGIN READ ONLY;
+    SET LOCAL statement_timeout = '45s';
+    SET LOCAL lock_timeout = '5s';
+    WITH expected AS (
+      SELECT c.company_id, c.quote_id, c.id AS target_id, step.version, step.action,
+             step.actor_user_id, step.actor_generation
+      FROM knowledge.candidates c
+      LEFT JOIN knowledge.versions v USING (company_id,id)
+      CROSS JOIN LATERAL (VALUES
+        (1, 'propose', c.proposer_user_id, c.proposer_generation),
+        (2, CASE c.status WHEN 'approved' THEN 'approve' WHEN 'rejected' THEN 'reject'
+                          WHEN 'withdrawn' THEN 'withdraw' END, c.decided_by_user_id, c.decided_generation),
+        (3, 'revoke', v.revoked_by_user_id, v.revoked_generation)
+      ) AS step(version,action,actor_user_id,actor_generation)
+      WHERE step.version <= c.version OR (step.version = 3 AND v.known_until IS NOT NULL)
+      UNION ALL
+      SELECT company_id, quote_id, id, 1, 'confirm', actor_user_id, actor_generation FROM knowledge.decisions
+    )
+    SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+      AND NOT EXISTS (
+        SELECT FROM expected e FULL JOIN knowledge.receipts r USING (company_id,target_id,version)
+        WHERE (e.quote_id,e.action,e.actor_user_id,e.actor_generation) IS DISTINCT FROM
+              (r.quote_id,r.action,r.actor_user_id,r.actor_generation)
+      ) AND NOT EXISTS (
+        SELECT FROM knowledge.candidates c FULL JOIN knowledge.versions v USING (company_id,id)
+        WHERE (c.status = 'approved') IS DISTINCT FROM (v.id IS NOT NULL)
+          OR (v.id IS NOT NULL AND (v.known_from,v.product,v.unit,v.customer_digest,v.min_quantity,v.max_quantity,
+                v.outcome,v.effective_from,v.effective_until,v.supersedes_version_id) IS DISTINCT FROM
+              (c.decided_at,c.product,c.unit,c.customer_digest,c.min_quantity,c.max_quantity,
+                c.outcome,c.effective_from,c.effective_until,c.supersedes_version_id))
+      ) AND NOT EXISTS (
+        SELECT FROM knowledge.decisions d CROSS JOIN LATERAL unnest(d.version_ids) AS used(id)
+        LEFT JOIN knowledge.versions v ON v.company_id = d.company_id AND v.id = used.id
+        WHERE v.outcome IS DISTINCT FROM 'allow' OR d.effective_at < v.effective_from
+          OR d.effective_at >= v.effective_until OR d.known_at < v.known_from OR d.known_at >= v.known_until
+      ); ROLLBACK;") == t ]] || die 'Knowledge history or receipts incomplete or unverifiable'
+}
+verify_db_network() {
+  [[ $(docker inspect -f '{{len .NetworkSettings.Networks}} {{with index .NetworkSettings.Networks "b-project_database"}}db{{end}}' "$db") == '1 db' &&
+     $(docker network inspect -f '{{.Driver}} {{.Internal}}' b-project_database) == 'bridge true' ]] ||
+    die 'Database network differs from the private configuration'
+}
+verify_home_volume() {
+  [[ $(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/paperclip"}}{{.Type}} {{.Name}} {{.RW}}{{end}}{{end}}' "$1") == 'volume b-project_home true' ]] ||
+    die 'Unexpected application data volume'
+}
+require_browser_model() {
+  # Compose short binds would otherwise create an empty host directory.
+  local dir=$root/models/browser-v1 file
+  [[ -d $dir && $(readlink -e "$dir") == "$dir" ]] || die 'Missing or invalid B-Project model directory'
+  for file in "$dir"/{wllama.js,wllama.wasm,Qwen3-0.6B-Q4_K_M.gguf}; do
+    [[ -f $file && -s $file && ! -L $file ]] || die 'Missing or invalid B-Project browser model file'
+  done
+}
+image_id() {
+  local data
+  data=$(docker image inspect -f '{{.Os}}/{{.Architecture}} {{.Id}}' "$1") || return 1
+  [[ $data == linux/amd64\ sha256:* ]] || die 'Expected a local linux/amd64 image'
+  printf '%s\n' "${data#* }"
+}
+
+require_private_terminal() {
+  [[ $(readlink -e "$root/current") == "$PWD" && ${SSH_TTY:-} =~ ^/dev/pts/[0-9]+$ &&
+     -t 0 && -t 1 && -t 2 && /proc/self/fd/0 -ef $SSH_TTY &&
+     /proc/self/fd/1 -ef $SSH_TTY && /proc/self/fd/2 -ef $SSH_TTY ]] ||
+    die 'Requires current release and a private root SSH terminal'
+}
+
+action=${1:-}
+case "$action" in
+  claim|enroll)
+    [[ $# == 1 ]] || die 'Account input is accepted only in the private terminal' ;;
+  entitlements|entitlements-check|continuity|continuity-check)
+    [[ $# == 1 ]] || die 'Operator input is accepted only in the private terminal'
+    require_private_terminal ;;
+esac
+# Emergency isolation must work even when PG is down or a tag has disappeared.
+if [[ $action == stop ]]; then
+  app=$(docker ps -q --filter label=com.docker.compose.project=b-project \
+    --filter label=com.docker.compose.service=app --filter label=bproject.release)
+  if [[ -n $app ]]; then
+    mapfile -t app_ids <<<"$app"
+    docker stop --time 90 "${app_ids[@]}"
+  fi
+  exit 0
+fi
+require_idle
+case "$action" in
+  prepare|upgrade|rollback|start|claim|enroll) require_browser_model ;;
+esac
+if [[ $action == pin ]]; then
+  [[ $# == 3 && $2 =~ ^[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9_][A-Za-z0-9_.-]*$ &&
+     $2 != *:latest && $3 =~ ^[a-z0-9][a-z0-9._/-]*:17([.-][A-Za-z0-9_.-]+)?$ ]] ||
+    die 'pin requires a versioned local app tag and a PG 17 tag'
+  app_id=$(image_id "$2")
+  pg_id=$(image_id "$3")
+  offline_run --entrypoint sh "$app_id" -ec '
+    test "$(id -u node)" = 1000
+    command -v jq >/dev/null
+    command -v curl >/dev/null
+    test -f /app/server/dist-runtime/index.mjs
+    # Check the claim condition and the targeted invite path in the source.
+    grep -Fq "isPuqiWorkspace(" /app/server/src/routes/access.ts
+    grep -Fq "signUpDisabled || disableBrowserClaims" /app/server/src/routes/access.ts
+    grep -Fq "puqiInviteRecipient(" /app/server/src/routes/access.ts
+    grep -Fwq puqiRecipientSecret /app/server/src/services/puqi-invites.ts
+    # Match stable environment and property names, as in start.sh.
+    for marker in PUQI_WORKSPACE puqiWorkspace BPROJECT_PRIVATE_CLAIM puqiRecipientSecret; do
+      grep -Fwq "$marker" /app/server/dist-runtime/*.mjs
+    done
+    # The legacy handler checks only signUpDisabled && !privateRecovery.
+    # Stay within its block across line breaks and reject stale copies too.
+    gate="BPROJECT_PRIVATE_CLAIM[^{}]*[.]signUpDisabled[[:space:]]*"
+    grep -zEq "${gate}[|][|]" /app/server/dist-runtime/*.mjs
+    legacy_status=0
+    grep -zEq "${gate}&&" /app/server/dist-runtime/*.mjs || legacy_status=$?
+    test "$legacy_status" = 1  # No match, not a read error.
+    test -f /app/ui/dist/index.html
+    test -f /app/packages/db/src/client.ts
+    test -s /app/packages/db/src/migrations/0523_industry.sql
+    test -s /app/packages/db/src/migrations/0524_execution.sql
+    test -s /app/packages/db/src/migrations/0525_slack_channel.sql
+    test -s /app/packages/db/src/migrations/0526_devices.sql
+    test -s /app/packages/db/src/migrations/0527_assistant_handoffs.sql
+    test -s /app/packages/db/src/migrations/0528_knowledge.sql
+    test -s /app/packages/shared/src/validators/knowledge.ts
+    test -s /app/server/src/routes/knowledge.ts
+    for module in index access context sources board proposals governance versions decisions resolve impact receipts scope timeline; do
+      test -s "/app/server/src/services/knowledge/$module.ts"
+    done
+    test -s /app/packages/db/src/migrations/0529_continuity.sql
+    test -s /app/packages/shared/src/validators/continuity.ts
+    test -s /app/server/src/routes/continuity.ts
+    test -s /app/server/src/middleware/continuity-guard.ts
+    test -s /app/server/src/scripts/bproject-continuity.ts
+    for module in index access context catalog snapshot files issues quotes events attachments skills ledger \
+      operator operator-input retire obligations; do
+      test -s "/app/server/src/services/continuity/$module.ts"
+    done
+    test -s /app/server/src/routes/assistant-handoffs.ts
+    test -s /app/server/src/services/assistant-handoffs/index.ts
+    test -s /app/server/src/services/assistant-handoffs/access.ts
+    test -s /app/server/src/services/assistant-handoffs/package.ts
+    test -s /app/server/src/services/assistant-handoffs/receipts.ts
+    test -s /app/packages/shared/src/validators/assistant-handoffs.ts
+    test -s /app/packages/shared/src/validators/assistant-artifact.ts
+    test -s /app/server/src/routes/devices.ts
+    test -s /app/server/src/routes/device-commands.ts
+    test -s /app/server/src/services/devices/ingress.ts
+    test -s /app/server/src/services/devices/leases.ts
+    test -s /app/server/src/services/devices/keys.ts
+    test -s /app/server/src/services/devices/signatures.ts
+    test -s /app/server/src/routes/coordination-channels.ts
+    test -s /app/server/src/services/coordination/channels.ts
+    test -s /app/server/src/services/chat-channels/slack/bproject-installation.ts
+    test -s /app/server/src/services/chat-channels/slack/bproject-protocol.ts
+    test -s /app/server/src/services/chat-channels/slack/bproject-command.ts
+    test -s /app/server/src/services/chat-channels/inbound/bproject-command.ts
+    test -s /app/server/src/scripts/bproject-entitlements.ts
+    test -s /app/server/src/services/execution/operator.ts
+    test -s /app/server/src/services/execution/operator-input.ts
+    test -f /app/packages/db/node_modules/tsx/dist/loader.mjs
+    test -f /app/packages/db/node_modules/postgres/package.json'
+  # Resolve from the server package like the private CLI. The bill branch is
+  # lazy, so importing the operator alone would miss its finance dependencies.
+  # No mounts, inherited settings, stdin or CLI main. Never create a DB client.
+  offline_container --memory 320m --memory-swap 448m --pids-limit 96 --ulimit core=0 \
+    --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges --log-driver none \
+    --workdir /app/server --entrypoint /usr/bin/env "$app_id" -i \
+    PATH=/usr/local/bin:/usr/bin:/bin NODE_ENV=production PAPERCLIP_DEPLOYMENT_MODE=authenticated \
+    PAPERCLIP_DEPLOYMENT_EXPOSURE=private BPROJECT_MANUAL_ONLY=1 \
+    PAPERCLIP_TELEMETRY_DISABLED=1 PAPERCLIP_DISABLE_CWD_ENV_FILE=true TSX_DISABLE_CACHE=1 GOMAXPROCS=1 \
+    node --max-old-space-size=224 --import /app/packages/db/node_modules/tsx/dist/loader.mjs \
+    --input-type=module --eval '
+      await import("./src/scripts/bproject-entitlements.ts");
+      await import("./src/scripts/bproject-continuity.ts");
+      const { operatorLineLimit: limit } = await import("./src/services/continuity/operator-input.ts");
+      const { operate: continuity } = await import("./src/services/continuity/operator.ts");
+      if (limit !== 65536 || typeof continuity !== "function") throw new Error("Missing continuity exports");
+      const { createDb } = await import("@paperclipai/db");
+      const { operatorLineLimit } = await import("./src/services/execution/operator-input.ts");
+      const { operate } = await import("./src/services/execution/operator.ts");
+      const { reconcileExecutionBill } = await import("./src/services/execution/provider-cost.ts");
+      if (operatorLineLimit !== 65536 || ![createDb, operate, reconcileExecutionBill].every(fn => typeof fn === "function"))
+        throw new Error("Missing private operator exports");
+    ' >/dev/null 2>&1 || die 'Private operator or billing import failed in the offline image'
+  offline_run --entrypoint postgres "$pg_id" --version | grep -q 'PostgreSQL) 17\.'
+  [[ -s ops/execution.sql && -s ops/accounting.sql ]] || die 'Missing execution preflight'
+  [[ -s ops/channels.sql ]] || die 'Missing Slack command preflight'
+  [[ -s ops/devices.sql ]] || die 'Missing device preflight'
+  [[ -s ops/assistant-handoffs.sql ]] || die 'Missing assistant handoff preflight'
+  [[ -s ops/knowledge.sql ]] || die 'Missing knowledge preflight'
+  [[ -s ops/continuity.sql && -s ops/continuity-history.sql ]] || die 'Missing continuity preflight'
+  chmod 755 ops
+  chmod 644 ops/{admin.sql,industry.sql,execution.sql,channels.sql,devices.sql,assistant-handoffs.sql,knowledge.sql,continuity.sql,limits.sh,start.sh,guard.mjs,claim.mjs,migrate.mjs}
+  if [[ -e .images || -L .images ]]; then
+    [[ -f .images && ! -L .images && $(<.images) == "$2 $app_id $3 $pg_id" ]] || die 'Pinned images differ'
+  else
+    printf '%s %s %s %s\n' "$2" "$app_id" "$3" "$pg_id" >.images
+  fi
+fi
+read -r BPROJECT_IMAGE app_id BPROJECT_POSTGRES pg_id <.images
+export BPROJECT_IMAGE BPROJECT_POSTGRES
+[[ $(image_id "$BPROJECT_IMAGE") == "$app_id" && $(image_id "$BPROJECT_POSTGRES") == "$pg_id" ]] ||
+  die 'Missing or retagged image. Restore the pinned IDs first.'
+project_compose --profile maintenance config -q
+if [[ $action == pin ]]; then
+  echo "Pinned $BPROJECT_RELEASE $app_id $pg_id"
+  exit 0
+fi
+
+app_keys=(password pricing auth agent tool decision master)
+volumes=(b-project_pgdata b-project_home)
+if [[ $action == init ]]; then
+  [[ ! -e $private && ! -e $root/current && ! -L $root/current && ! -e $root/cluster ]] || die 'Existing installation'
+  containers=$(docker ps -aq --filter label=com.docker.compose.project=b-project)
+  networks=$(docker network ls -q --filter label=com.docker.compose.project=b-project)
+  occupied=$(ss -H -ltn 'sport = :17127')
+  [[ -z $containers$networks$occupied ]] || die 'Project or port already in use'
+  existing=$(docker volume ls -q)
+  for volume in "${volumes[@]}"; do
+    if grep -Fxq "$volume" <<<"$existing"; then die "Volume already exists: $volume"; fi
+  done
+  pg_uid=$(offline_run --entrypoint id "$pg_id" -u postgres)
+  mkdir -m 700 "$private" "$private"/{app,migrate,db}
+  for path in db/password migrate/password "${app_keys[@]/#/app/}"; do
+    openssl rand -hex 32 >"$private/$path"
+    chmod 400 "$private/$path"
+  done
+  chown -R "$pg_uid" "$private/db"
+  chown -R 1000 "$private/app" "$private/migrate"
+  for volume in "${volumes[@]}"; do
+    docker volume create --label bproject.database=bproject "$volume" >/dev/null
+  done
+  echo "Created isolated volumes and private files. Run prepare."
+  exit 0
+fi
+
+for volume in "${volumes[@]}"; do
+  [[ $(docker volume inspect -f '{{ index .Labels "bproject.database" }}' "$volume") == bproject ]] ||
+    die "Missing or foreign volume: $volume"
+done
+for path in db/password migrate/password "${app_keys[@]/#/app/}"; do
+  [[ -f $private/$path && ! -L $private/$path && $(stat -c %a "$private/$path") == 400 ]] ||
+    die 'Missing or unsafe private file'
+  grep -Eq '^[0-9a-f]{64}$' "$private/$path" || die 'Malformed private file'
+done
+
+# Never recreate a running PostgreSQL container or initialize an absent cluster on upgrade.
+db=$(project_compose ps -aq db)
+if [[ -n $db ]]; then
+  [[ $(docker inspect -f '{{index .Config.Labels "bproject.database"}} {{.Image}}' "$db") == "bproject $pg_id" ]] ||
+    die 'Unexpected database container or PostgreSQL image'
+elif [[ -e $root/cluster || $action != prepare ]]; then
+  die 'Database container missing. Inspect persistent storage before recovery.'
+fi
+if [[ $action == prepare ]]; then
+  require_stopped
+  app=$(project_compose ps -aq app)
+  [[ ! -e $root/current && ! -L $root/current ]] || die 'Use upgrade for an existing app'
+  if [[ -n $app ]]; then
+    [[ $(docker inspect -f '{{index .Config.Labels "bproject.release"}} {{.Image}}' "$app") == "$BPROJECT_RELEASE $app_id" ]] ||
+      die 'Previous first launch belongs to another release'
+  fi
+  project_compose up -d --wait --wait-timeout 150 --pull never --no-build --no-recreate db
+  db=$(project_compose ps -q db)
+  [[ $(docker inspect -f '{{index .Config.Labels "bproject.database"}} {{.Image}}' "$db") == "bproject $pg_id" ]] ||
+    die 'New cluster does not match the pinned database'
+fi
+verify_db_network
+[[ $(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Type}} {{.Name}} {{.RW}}{{end}}{{end}}' "$db") == 'volume b-project_pgdata true' ]] ||
+  die 'Unexpected PostgreSQL data volume'
+db_exec sh -s -- db <ops/limits.sh
+cluster=$(project_psql -c 'SELECT system_identifier FROM pg_control_system()')
+[[ $cluster =~ ^[0-9]+$ ]] || die 'Cannot identify database'
+if [[ $action == prepare && ! -e $root/cluster ]]; then
+  printf '%s\n' "$cluster" >"$root/cluster"
+fi
+[[ $cluster == "$(<"$root/cluster")" ]] || die 'Unexpected cluster'
+
+migrate() {
+  require_stopped
+  echo 'Applying migrations with bproject_migrator'
+  project_compose run --rm --no-deps -T --label bproject.operation=migration migrate ||
+    die 'Native migration failed. Application remains stopped.'
+  project_psql <ops/access.sql || die 'Migration failed stage=access. Application remains stopped.'
+  verify_permissions || die 'Migration failed stage=permissions. Application remains stopped.'
+  project_psql -c "SELECT 'Drizzle entries: ' || count(*) FROM drizzle.__drizzle_migrations"
+}
+
+# A pending B-Project workspace can serve any number of ordinary users. Keep
+# the count private for the isolated account command's before/after checks.
+admin_snapshot() {
+  local snapshot
+  snapshot=$(project_psql <ops/admin.sql) || die 'Cannot verify account state'
+  [[ $snapshot =~ ^(ready|bootstrap_pending)\|[0-9]+$ ]] || die 'Unsafe administrator or bootstrap invitation state'
+  printf '%s\n' "$snapshot"
+}
+admin_state() {
+  local snapshot
+  snapshot=$(admin_snapshot) || return 1
+  printf '%s\n' "${snapshot%|*}"
+}
+
+check_entry() {
+  local state app listeners
+  state=$(admin_state)
+  [[ $# == 0 || $state == "$1" ]] || die 'Administrator state changed during startup'
+  app=$(project_compose ps -q app)
+  [[ $(docker inspect -f '{{index .Config.Labels "bproject.release"}} {{.Image}}' "$app") == "$BPROJECT_RELEASE $app_id" ]] ||
+    die 'Unexpected running image or release'
+  verify_home_volume "$app"
+  # Check only the new entry. Backups also inspect earlier containers.
+  [[ $(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/ui/dist/puqi-model-v1"}}{{.Type}} {{.Source}} {{.RW}}{{end}}{{end}}' "$app") == "bind $root/models/browser-v1 false" ]] ||
+    die 'Expected the read-only B-Project browser model mount'
+  [[ $(docker inspect -f '{{len .NetworkSettings.Networks}} {{with index .NetworkSettings.Networks "b-project_database"}}db{{end}} {{with index .NetworkSettings.Networks "b-project_entry"}}entry{{end}}' "$app") == '2 db entry' &&
+     $(docker network inspect -f '{{.Driver}} {{index .Options "com.docker.network.bridge.enable_ip_masquerade"}}' b-project_entry) == 'bridge false' ]] ||
+    die 'Unexpected app network'
+  [[ $(project_compose port app 17127) == 127.0.0.1:17127 ]] || die 'Incorrect port mapping'
+  listeners=$(ss -H -ltn 'sport = :17127' | awk '{print $4}')
+  [[ $listeners == 127.0.0.1:17127 ]] || die 'Unexpected host listener'
+  project_compose exec -T --user node app sh /ops/start.sh check
+  python3 ops/check.py "$state"
+}
+
+publish() (
+  local state
+  require_idle
+  state=$(admin_state)
+  verify_permissions
+  if [[ $action == rollback ]]; then
+    require_continuity_idle
+    require_knowledge_idle
+    require_handoff_idle
+    require_device_idle
+  fi
+  trap 'project_compose stop app >&2 || true' EXIT
+  trap 'exit 1' HUP INT TERM QUIT PIPE
+  project_compose up -d --no-deps --pull never --no-build --force-recreate --wait --wait-timeout 200 app
+  check_entry "$state"
+  ln -s "$PWD" "$root/next.$$"
+  mv -Tf "$root/next.$$" "$root/current"
+  trap - EXIT
+)
+
+verify_backup() {
+  local dir=$1 entries
+  (cd "$dir" && sha256sum --quiet --strict -c SHA256SUMS)
+  tar -tzf "$dir/home.tar.gz" >/dev/null
+  # Check the snapshot's migration level, including pre-upgrade backups.
+  # Empty tables must still be present, including their separate receipts.
+  entries=$(wc -l <"$dir/journal")
+  [[ $entries -gt 0 ]] || die 'Missing backup migration history'
+  db_exec pg_restore --list <"$dir/db.dump" | awk -v entries="$entries" '
+    $4 == "TABLE" && $5 == "DATA" && $6 == "public" { workspace[$7]++ }
+    $4 == "TABLE" && $5 == "DATA" && $6 == "channels" { saved[$7]++ }
+    $4 == "TABLE" && $5 == "DATA" && $6 == "devices" { devices[$7]++ }
+    $4 == "TABLE" && $5 == "DATA" && $6 == "assistant_handoffs" { handoffs[$7]++ }
+    $4 == "TABLE" && $5 == "DATA" && $6 == "knowledge" { knowledge[$7]++ }
+    $4 == "TABLE" && $5 == "DATA" && $6 == "continuity" { continuity[$7]++ }
+    END {
+      if (entries >= 524 && (saved["slack_groups"] != 1 || saved["slack_bindings"] != 1 ||
+          saved["slack_receipts"] != 1 || saved["slack_inbox"] != 1)) exit 1
+      if (entries >= 525 && (devices["bindings"] != 1 || devices["jobs"] != 1 || devices["receipts"] != 1)) exit 1
+      if (entries >= 526 && (handoffs["handoffs"] != 1 || handoffs["receipts"] != 1)) exit 1
+      if (entries >= 527 && (knowledge["candidates"] != 1 || knowledge["versions"] != 1 ||
+          knowledge["decisions"] != 1 || knowledge["receipts"] != 1)) exit 1
+      if (entries >= 528 && (continuity["closures"] != 1 || continuity["suspensions"] != 1)) exit 1
+      if (entries >= 528 && (workspace["user"] != 1 || workspace["account"] != 1 ||
+          workspace["session"] != 1 || workspace["instance_user_roles"] != 1 ||
+          workspace["companies"] != 1 || workspace["company_memberships"] != 1 ||
+          workspace["principal_permission_grants"] != 1 || workspace["invites"] != 1 ||
+          workspace["join_requests"] != 1)) exit 1
+    }
+  ' || die 'Invalid backup catalog or missing workspace, channel, device, assistant handoff, knowledge or continuity data sections'
+  db_exec pg_restore --exit-on-error --file=/dev/null <"$dir/db.dump"
+  echo "Archive contents and checksums verified: $dir"
+}
+
+backup() {
+  local dir old
+  old=$(readlink -e "$root/current")
+  [[ $old == "$root"/releases/* && -f $old/.images ]] || die 'Previous release missing'
+  local old_tag old_id db_tag db_id
+  read -r old_tag old_id db_tag db_id <"$old/.images"
+  [[ $(image_id "$old_tag") == "$old_id" && $(image_id "$db_tag") == "$pg_id" && $pg_id == "$db_id" ]] ||
+    die 'Previous image pair unavailable. Restore rollback point first.'
+  verify_home_volume "$(project_compose ps -aq app)"
+  mkdir -p "$root/backups"
+  dir=$(mktemp -d "$root/backups/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
+  project_compose stop app
+  require_stopped
+  printf '%s\n' "$old" >"$dir/release"
+  cp "$old/.images" "$dir/images"
+  project_psql -c 'SELECT id,hash,created_at FROM drizzle.__drizzle_migrations ORDER BY id' >"$dir/journal"
+  db_exec pg_dump --format=custom --dbname=bproject >"$dir/db.dump"
+  offline_run --entrypoint tar \
+    --mount type=volume,source=b-project_home,target=/paperclip,readonly,volume-nocopy \
+    "$app_id" -C /paperclip -czf - . >"$dir/home.tar.gz"
+  (cd "$dir" && sha256sum release images journal db.dump home.tar.gz >SHA256SUMS)
+  verify_backup "$dir"
+  touch "$dir/verified"
+}
+
+require_device_idle() {
+  # Only the existing local PG peer can see all companies. An expired lease
+  # still occupies the live slot. Never cancel it or infer a result here.
+  local empty
+  require_stopped
+  [[ $(project_psql -c "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+    AND NOT EXISTS (SELECT FROM devices.bindings WHERE revoked_at IS NULL AND expires_at > clock_timestamp())
+    AND NOT EXISTS (SELECT FROM devices.jobs WHERE status IN ('waiting','leased') OR lease_expires_at IS NOT NULL)") == t ]] ||
+    die 'Device authority or work unresolved. Keep stopped and reconcile before recovery.'
+
+  # Older code cannot show revocations, completed jobs or their receipts.
+  if ! empty=$(project_psql -c "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+    AND NOT EXISTS (SELECT FROM devices.bindings)
+    AND NOT EXISTS (SELECT FROM devices.jobs)
+    AND NOT EXISTS (SELECT FROM devices.receipts)") || [[ $empty != t ]]; then
+    die 'Device history exists or could not be checked. Keep stopped and preserve all records.'
+  fi
+}
+
+require_handoff_idle() {
+  # Include confirmed candidates and lost access. Downgrading must not
+  # remove the only means of withdrawal while a package could still be live.
+  local empty
+  require_stopped
+  [[ $(project_psql -c "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+    AND NOT EXISTS (SELECT FROM assistant_handoffs.handoffs
+      WHERE status IN ('pending','imported','confirmed') AND expires_at > clock_timestamp())") == t ]] ||
+    die 'Unexpired assistant handoffs or unknown state. Keep stopped and reconcile before recovery.'
+
+  # Expiry does not erase imported or confirmed artifacts. Even after
+  # withdrawal, the card references and receipt history still matter.
+  if ! empty=$(project_psql -c "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+    AND NOT EXISTS (SELECT FROM assistant_handoffs.handoffs)
+    AND NOT EXISTS (SELECT FROM assistant_handoffs.receipts)") || [[ $empty != t ]]; then
+    die 'Assistant handoff history exists or could not be checked. Keep stopped and preserve all records.'
+  fi
+}
+
+require_knowledge_idle() {
+  # Older versions cannot replay internal decisions or see withdrawn,
+  # future or superseded rules. Never remove history to allow a downgrade.
+  require_stopped
+  [[ $(project_psql -c "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+    AND NOT EXISTS (SELECT FROM knowledge.candidates)
+    AND NOT EXISTS (SELECT FROM knowledge.versions)
+    AND NOT EXISTS (SELECT FROM knowledge.decisions)
+    AND NOT EXISTS (SELECT FROM knowledge.receipts)") == t ]] ||
+    die 'Knowledge history exists or could not be checked. Keep stopped and reconcile before recovery.'
+}
+
+require_continuity_idle() {
+  # A previous build cannot enforce the read-only cutoff or revocations.
+  # Expiry, archive state and an empty ledger are never rollback permissions.
+  local empty
+  require_stopped
+  if ! empty=$(project_psql -c "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+    AND NOT EXISTS (SELECT FROM continuity.closures)
+    AND NOT EXISTS (SELECT FROM continuity.suspensions)") || [[ $empty != t ]]; then
+    die 'Continuity history exists or could not be checked. Keep stopped and preserve all records.'
+  fi
+}
+
+pre_p53_check() {
+  require_stopped
+  verify_permissions
+  project_compose run --rm --no-deps -T app sh /ops/start.sh check
+  require_continuity_idle
+  echo 'No closure or suspension records. Verify target compatibility separately. Entry remains stopped.'
+}
+
+pre_p51_check() {
+  pre_p53_check
+  require_knowledge_idle
+  echo 'No knowledge records. Verify target compatibility separately. Entry remains stopped.'
+}
+
+pre_p43_check() {
+  pre_p51_check
+  require_handoff_idle
+  echo 'No assistant handoff records. Verify target compatibility separately. Entry remains stopped.'
+}
+
+pre_p42_check() {
+  pre_p43_check
+  require_device_idle
+  echo 'No device records. Verify target compatibility separately. Entry remains stopped.'
+}
+
+pre_p4_check() {
+  # Older releases cannot see these grants, consumed triggers or unknown
+  # replies. Do not fetch a row or run a command to probe their presence.
+  pre_p42_check
+  [[ $(project_psql -c "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AND NOT (
+    EXISTS (SELECT FROM channels.slack_groups) OR EXISTS (SELECT FROM channels.slack_bindings)
+    OR EXISTS (SELECT FROM channels.slack_receipts) OR EXISTS (SELECT FROM channels.slack_inbox))") == t ]] ||
+    die 'Channel evidence exists or could not be checked. Keep stopped and reconcile before recovery.'
+  echo 'No channel records. Check earlier release compatibility separately. Entry remains stopped.'
+}
+
+recover_account() {
+  trap - EXIT
+  trap '' HUP INT TERM QUIT PIPE
+  unset email password confirm name
+  local ids after running
+  if [[ -n $account_client ]]; then kill -TERM "$account_client" 2>/dev/null || true; fi
+  # Never stop a different release, an unrelated container or a migration.
+  ids=$(docker ps -q --filter label=com.docker.compose.project=b-project \
+    --filter label=com.docker.compose.service=app --filter "label=bproject.release=$BPROJECT_RELEASE" \
+    --filter "label=bproject.operation=$account_job")
+  if [[ -n $ids ]]; then
+    local -a private_ids
+    mapfile -t private_ids <<<"$ids"
+    docker stop --time 90 "${private_ids[@]}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n $account_client ]]; then wait "$account_client" 2>/dev/null || true; fi
+  require_idle
+  running=$(project_compose ps -q app)
+  after=$(admin_snapshot)
+  if [[ -n $previous_app && -z $running && $after == "$account_before" &&
+        ( $after == ready\|* || $after == bootstrap_pending\|* ) ]]; then
+    require_stopped
+    # SSH may already have disconnected. The subshell has its own stop-on-failure trap.
+    publish </dev/null >/dev/null 2>&1
+    echo 'Account operation failed. Unchanged protected entry restored.' >&2
+  else
+    echo 'Account operation interrupted. Check state before recovery. No entry was opened.' >&2
+  fi
+  exit 1
+}
+
+account() {
+  local mode email password confirm name expected rc=0
+  export -n email password confirm name
+  account_before=$(admin_snapshot)
+  case "$action/$account_before" in
+    claim/bootstrap_pending\|*) mode=signup ;;
+    enroll/ready\|*) mode=enroll ;;
+    *) die 'Administrator or enrollment state does not permit this operation' ;;
+  esac
+  expected=$((${account_before#*|} + 1))
+  [[ -t 0 && -t 1 && -t 2 && $(readlink -e "$root/current") == "$PWD" ]] ||
+    die 'Requires a private terminal on current release'
+  verify_permissions
+  IFS= read -rs -p 'Email (hidden): ' email; echo
+  IFS= read -rs -p 'Name (hidden): ' name; echo
+  [[ -n $name ]] || die 'Name required for a new account'
+  IFS= read -rs -p 'Password (hidden): ' password; echo
+  IFS= read -rs -p 'Confirm (hidden): ' confirm; echo
+  [[ $password == "$confirm" ]] || die 'Passwords must match'
+  [[ $email == ?*@?* && ${#password} -ge 12 && ${#password} -le 128 ]] ||
+    die 'Check input. Password must be 12 to 128 characters.'
+  previous_app=$(project_compose ps -q app)
+  account_client=''
+  account_job=account-$$
+  trap recover_account EXIT
+  trap 'exit 1' HUP INT TERM QUIT PIPE
+  project_compose stop app
+  require_stopped
+  [[ $account_before == "$(admin_snapshot)" ]] || die 'Account state changed'
+  # Wait on the Docker CLI directly so Bash can handle terminal loss during the run.
+  # No --service-ports. Credentials travel solely through the pipe.
+  printf '%s\n' "$email" "$password" "$name" |
+    "${compose[@]}" run --no-deps --rm -T --label "bproject.operation=$account_job" app sh /ops/start.sh "$mode" &
+  account_client=$!
+  unset email name password confirm
+  wait "$account_client" || rc=$?
+  account_client=''
+  [[ $rc == 0 ]] || exit 1
+  require_stopped
+  trap - EXIT HUP INT TERM QUIT PIPE
+  [[ $(admin_snapshot) == "ready|$expected" ]] || die 'Account change not verified. Keep entry stopped.'
+  if [[ $mode == signup ]]; then
+    # Only the first claim must leave exactly one administrator.
+    [[ $(project_psql -c "SELECT count(*) FROM public.instance_user_roles WHERE role='instance_admin'") == 1 ]] ||
+      die 'First administrator count not verified. Keep entry stopped.'
+  fi
+  publish
+  if [[ $mode == enroll ]]; then
+    echo 'Native login created. Company access requires separate approval.'
+  else
+    echo 'Native administrator claim verified.'
+  fi
+}
+
+private_operator() (
+  # No material on the command line, in the app, in a pipe, or in Docker logs.
+  # The CLI separately validates the evidence and asks for a fresh confirmation.
+  local consent operation=${action%-check}
+  trap 'exit 1' HUP INT TERM QUIT PIPE
+  require_private_terminal
+  [[ $(admin_state) == ready ]] || die 'Administrator claim required'
+  if [[ $action == "$operation" ]]; then
+    verify_permissions
+    check_entry
+    require_private_terminal
+    if [[ $operation == continuity ]]; then
+      IFS= read -rst 120 -p 'Private unrecorded terminal, verified contract, owner and separate admin approval, stop app for backup? Type PRIVATE: ' consent
+    else
+      IFS= read -rs -p 'Private unrecorded terminal, verified source and approval, stop app for backup? Type PRIVATE: ' consent
+    fi
+    echo
+    [[ $consent == PRIVATE ]] || die 'Cancelled'
+    require_private_terminal
+    backup
+    verify_permissions
+  else
+    # A ledger discrepancy blocks all writes, but not a protected lookup.
+    verify_catalog
+  fi
+  require_stopped
+  if [[ $operation == continuity ]]; then
+    # Validate the current image, full ordered history and function bodies
+    # even on a stopped, lookup-only recovery. No business inputs here.
+    project_compose run --rm --no-deps -T app sh /ops/start.sh check
+    require_stopped
+  fi
+  require_private_terminal
+  project_compose run --rm --no-deps --user 1000:1000 --label "bproject.operation=$action" \
+    migrate sh /ops/start.sh "$action" ||
+    die "Operation not confirmed. Keep stopped and reconcile with ${operation}-check. Do not retry the write."
+  require_private_terminal
+  require_stopped
+  if [[ $action == "$operation" ]]; then
+    publish
+  else
+    echo 'Read-only lookup finished. Entry remains stopped.'
+  fi
+)
+
+case "$action" in
+  prepare)
+    roles=$(project_psql -c "SELECT count(*) FROM pg_roles WHERE rolname IN ('bproject_migrator','bproject_pricing','bproject_app')")
+    if [[ $roles == 0 ]]; then
+      [[ $(project_psql -c "SELECT count(*) FROM pg_tables WHERE schemaname='public'") == 0 ]] ||
+        die 'Refusing to initialize a nonempty database'
+      {
+        printf '\\set migration_pw %s\n' "$(<"$private/migrate/password")"
+        printf '\\set app_pw %s\n' "$(<"$private/app/password")"
+        printf '\\set pricing_pw %s\n' "$(<"$private/app/pricing")"
+        cat ops/roles.sql
+      } | project_psql >/dev/null 2>&1 || die 'Dedicated role setup failed'
+    elif [[ $roles != 3 ]]; then
+      die 'Partial role setup'
+    fi
+    migrate
+    publish ;;
+  claim|enroll) account ;;
+  entitlements|entitlements-check|continuity|continuity-check) private_operator ;;
+  check) verify_permissions; check_entry ;;
+  backup)
+    [[ $(readlink -e "$root/current") == "$PWD" ]] || die 'Use current release for backup'
+    backup
+    publish ;;
+  verify)
+    [[ ${2:-} =~ ^[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9]{6}$ ]] || die 'Expected a backup directory name'
+    verify_backup "$root/backups/$2" ;;
+  upgrade)
+    [[ ${2:-} == --compatible ]] || die 'Review compatibility before upgrade'
+    backup
+    before_upgrade=$(admin_snapshot)
+    migrate
+    [[ $(admin_snapshot) == "$before_upgrade" ]] || die 'Account state changed during upgrade. Keep stopped.'
+    publish ;;
+  pre-p53-check) pre_p53_check ;;
+  pre-p51-check) pre_p51_check ;;
+  pre-p43-check) pre_p43_check ;;
+  pre-p42-check) pre_p42_check ;;
+  pre-p4-check) pre_p4_check ;;
+  pre-p3-check)
+    # Older release scripts cannot see channel evidence or P3 obligations.
+    # Check both here while stopped before considering an older rollback.
+    pre_p4_check
+    [[ $(project_psql -c "SELECT NOT (
+      EXISTS (SELECT FROM metering.operations) OR EXISTS (SELECT FROM metering.subscriptions)
+      OR EXISTS (SELECT FROM metering.rates) OR EXISTS (SELECT FROM metering.wallets)
+      OR EXISTS (SELECT FROM metering.budgets) OR EXISTS (SELECT FROM metering.batches)
+      OR EXISTS (SELECT FROM metering.allocations) OR EXISTS (SELECT FROM metering.ledger)
+      OR EXISTS (SELECT FROM metering.receipts) OR EXISTS (SELECT FROM metering.effects)
+      OR EXISTS (SELECT FROM public.decision_invocations WHERE feature = 'execution.card_risk'))") == t ]] ||
+      die 'Cannot exclude P3 obligations. Keep stopped and reconcile before recovery.'
+    echo 'No P3 records. Check earlier release compatibility separately. Entry remains stopped.' ;;
+  rollback)
+    [[ ${2:-} == --compatible ]] || die 'Review compatibility before rollback'
+    project_compose stop app
+    publish ;;
+  start)
+    [[ ! -e $root/current || $(readlink -e "$root/current") == "$PWD" ]] || die 'Use current release or rollback'
+    publish ;;
+  *) die 'Expected pin, init, prepare, check, claim, enroll, entitlements, entitlements-check, continuity, continuity-check, backup, verify, upgrade, pre-p53-check, pre-p51-check, pre-p43-check, pre-p42-check, pre-p4-check, pre-p3-check, rollback, start or stop' ;;
+esac

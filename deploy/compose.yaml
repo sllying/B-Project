@@ -1,0 +1,203 @@
+name: b-project
+
+x-paperclip: &paperclip
+  image: ${BPROJECT_IMAGE:?pin the production image}
+  pull_policy: never
+  labels:
+    bproject.release: ${BPROJECT_RELEASE:?choose a release}
+  working_dir: /app
+  # The production image already has tini and docker-entrypoint.sh (gosu node).
+  security_opt: [no-new-privileges:true]
+  # One Node container at a time (app, private login or migration).
+  cpus: 1.25
+  mem_limit: 704m
+  memswap_limit: 896m
+  pids_limit: 192
+  ulimits:
+    core: 0
+  stop_grace_period: 90s
+  logging:
+    driver: local
+    options: {max-size: 4m, max-file: "2"}
+
+services:
+  db:
+    image: ${BPROJECT_POSTGRES:?pin PostgreSQL 17}
+    pull_policy: never
+    restart: unless-stopped
+    labels: {bproject.database: bproject}
+    networks: [database]
+    cpus: 0.75
+    mem_limit: 288m
+    memswap_limit: 352m
+    shm_size: 64m
+    pids_limit: 128
+    stop_grace_period: 90s
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: bproject
+      POSTGRES_PASSWORD_FILE: /run/bproject/password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=peer
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - autovacuum_work_mem=16MB
+      - -c
+      - max_connections=36
+      - -c
+      - max_parallel_maintenance_workers=0
+      - -c
+      - max_parallel_workers_per_gather=0
+      - -c
+      - log_min_error_statement=panic
+      - -c
+      - log_parameter_max_length_on_error=0
+      - -c
+      - log_error_verbosity=terse
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - /opt/b-project/private/db:/run/bproject:ro,Z
+    healthcheck:
+      # The image's initialization server listens on the Unix socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "bproject"]
+      interval: 5s
+      timeout: 4s
+      retries: 18
+    logging:
+      driver: local
+      options: {max-size: 4m, max-file: "2"}
+
+  migrate:
+    <<: *paperclip
+    profiles: [maintenance]
+    restart: "no"
+    # Private entitlements and continuity commands share this one-shot profile.
+    # No app volume, other credentials, published ports or retained TTY output.
+    logging: {driver: "none"}
+    networks: [database]
+    environment:
+      NODE_OPTIONS: --max-old-space-size=416
+      PAPERCLIP_TELEMETRY_DISABLED: "1"
+      PAPERCLIP_DISABLE_CWD_ENV_FILE: "true"
+      TSX_DISABLE_CACHE: "1"
+    command: ["sh", "/ops/start.sh", "migrate"]
+    volumes:
+      - ./ops:/ops:ro,z
+      - /opt/b-project/private/migrate:/run/bproject:ro,Z
+
+  app:
+    <<: *paperclip
+    restart: unless-stopped
+    depends_on:
+      db: {condition: service_healthy}
+    networks: [entry, database]
+    ports:
+      - "127.0.0.1:17127:17127"
+    volumes:
+      - home:/paperclip
+      - /opt/b-project/models/browser-v1:/app/ui/dist/puqi-model-v1:ro,z
+      - ./ops:/ops:ro,z
+      - /opt/b-project/private/app:/run/bproject:ro,z
+    command: ["sh", "/ops/start.sh", "serve"]
+    environment:
+      NODE_OPTIONS: --max-old-space-size=416
+      SERVE_UI: "true"
+      HOST: 0.0.0.0
+      PAPERCLIP_BIND: lan
+      PORT: "17127"
+      PAPERCLIP_INSTANCE_ID: b-project
+      PAPERCLIP_CONFIG: /paperclip/instances/b-project/config.json
+      PAPERCLIP_DEPLOYMENT_MODE: authenticated
+      PAPERCLIP_DEPLOYMENT_EXPOSURE: private
+      PAPERCLIP_PUBLIC_URL: http://127.0.0.1:17127
+      PAPERCLIP_AUTH_BASE_URL_MODE: explicit
+      PUQI_WORKSPACE: "1"
+      PAPERCLIP_AUTH_DISABLE_SIGN_UP: "false"
+      PAPERCLIP_AUTH_RATE_LIMIT_ENABLED: "true"
+      PAPERCLIP_ISSUE_PRIVACY_MODE: enforce
+      PAPERCLIP_RESPONSIBLE_USER_AUTHZ_MODE: enforce
+      PAPERCLIP_CUSTOMER_SUCCESS_AUTHORITY_ENABLED: "false"
+      PAPERCLIP_CUSTOMER_SUCCESS_INSPECTION_ENABLED: "false"
+      PAPERCLIP_DISABLE_CWD_ENV_FILE: "true"
+      PAPERCLIP_SECRETS_PROVIDER: local_encrypted
+      PAPERCLIP_SECRETS_STRICT_MODE: "true"
+      PAPERCLIP_STORAGE_PROVIDER: local_disk
+      PAPERCLIP_MIGRATION_PROMPT: never
+      PAPERCLIP_MIGRATION_AUTO_APPLY: "false"
+      DATABASE_POOL_MAX: "5"
+      DATABASE_DEDICATED_CONNECTION_MAX: "3"
+      PAPERCLIP_DB_BACKUP_ENABLED: "false"
+      PAPERCLIP_LOG_LEVEL: warn
+      PAPERCLIP_TELEMETRY_DISABLED: "1"
+      PAPERCLIP_POSTHOG_BROWSER_ENABLED: "false"
+      PAPERCLIP_POSTHOG_REPLAY_ENABLED: "false"
+      PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false"
+      PAPERCLIP_ENABLE_COMPANY_DELETION: "false"
+      PAPERCLIP_HIDDEN_SETTINGS: instance.plugins,instance.adapters,instance.environments,instance.experimental,instance.general.feedbackDataSharingPreference,company.connections.fastResponses
+      PAPERCLIP_DISABLE_PLUGIN_AUTOBUILD: "1"
+      PAPERCLIP_BUNDLED_PLUGIN_ROOT: /opt/disabled
+      PAPERCLIP_KUBERNETES_PLUGIN_PATH: /opt/disabled/kubernetes
+      PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: "false"
+      PAPERCLIP_VERCEL_CONNECT_ENABLED: "false"
+      PAPERCLIP_ADAPTERS: "[]"
+      BPROJECT_MANUAL_ONLY: "1"
+      # Fixed for this release. No interpolation from the operator's environment.
+      BPROJECT_CARD_RISK_ENABLED: "0"
+      BPROJECT_SLACK_COMMANDS_ENABLED: "0"
+      BPROJECT_DEVICES_ENABLED: "0"
+      # Assistant handoffs and purchase checks use the manual board session only.
+      PAPERCLIP_RUNNER_NETWORK_ACCESS: disabled
+      HEARTBEAT_SCHEDULER_ENABLED: "false"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          test "$$BPROJECT_MANUAL_ONLY" = 1 &&
+          test "$$PUQI_WORKSPACE" = 1 &&
+          test "$$PAPERCLIP_AUTH_DISABLE_SIGN_UP" = false &&
+          test "$$PAPERCLIP_AUTH_RATE_LIMIT_ENABLED" = true &&
+          test "$$PAPERCLIP_ADAPTERS" = '[]' &&
+          test "$$BPROJECT_CARD_RISK_ENABLED" = 0 &&
+          test "$$BPROJECT_SLACK_COMMANDS_ENABLED" = 0 &&
+          test "$$BPROJECT_DEVICES_ENABLED" = 0 &&
+          test "$$PAPERCLIP_SECRETS_PROVIDER" = local_encrypted &&
+          test "$$PAPERCLIP_SECRETS_STRICT_MODE" = true &&
+          test "$$PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED" = false &&
+          test "$$PAPERCLIP_AUTH_BASE_URL_MODE" = explicit &&
+          test "$$PAPERCLIP_PUBLIC_URL" = http://127.0.0.1:17127 &&
+          test "$$PAPERCLIP_RUNNER_NETWORK_ACCESS" = disabled &&
+          test "$$HEARTBEAT_SCHEDULER_ENABLED" = false &&
+          curl -fsS --max-time 4 http://127.0.0.1:17127/api/health |
+          jq -e '.status == "ok" and .deploymentMode == "authenticated" and
+          (env.TRUST_PROXY == null and env.PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL == null) and
+          ([env | keys[] | select(startswith("BPROJECT_SLACK_"))] == ["BPROJECT_SLACK_COMMANDS_ENABLED"]) and
+          ([env | keys[] | select(startswith("BPROJECT_DEVICE"))] == ["BPROJECT_DEVICES_ENABLED"]) and
+          ([env | keys[] | select(startswith("BPROJECT_ASSISTANT") or startswith("BPROJECT_KNOWLEDGE") or
+              startswith("BPROJECT_CONTINUITY") or startswith("BPROJECT_PRIVATE_"))] == []) and
+          .deploymentExposure == "private" and .signUpDisabled == false and
+          .puqiWorkspace == true and .bprojectCompanyControls == true and
+          .bootstrapInviteActive == false and
+          (.bootstrapStatus == "ready" or .bootstrapStatus == "bootstrap_pending")' >/dev/null
+      interval: 15s
+      timeout: 6s
+      start_period: 90s
+      retries: 4
+
+networks:
+  database:
+    internal: true
+  entry:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+
+# Explicit creation only. A missing volume on an upgrade must fail closed.
+volumes:
+  pgdata: {external: true, name: b-project_pgdata}
+  home: {external: true, name: b-project_home}

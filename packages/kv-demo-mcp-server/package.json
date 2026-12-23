@@ -1,0 +1,46 @@
+{
+  "name": "@paperclipai/kv-demo-mcp-server",
+  "version": "0.1.0",
+  "license": "MIT",
+  "homepage": "https://github.com/sllying/B-Project#readme",
+  "bugs": {
+    "url": "https://github.com/sllying/B-Project/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sllying/B-Project",
+    "directory": "packages/kv-demo-mcp-server"
+  },
+  "type": "module",
+  "bin": {
+    "paperclip-kv-demo-mcp-server": "./dist/main.js",
+    "paperclip-tasks-demo-mcp-server": "./dist/tasks/main.js"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf dist",
+    "start": "node dist/main.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.31.0",
+    "zod": "^4.6.6"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.0.3"
+  },
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "private": true
+}
